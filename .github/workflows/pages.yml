@@ -1,0 +1,127 @@
+name: Deploy Organization GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Verify and stage website
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout root repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: root-repo
+          persist-credentials: false
+
+      - name: Checkout vulpi-apps/website (token-free public checkout)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vulpi-apps/website
+          ref: main
+          path: site
+          persist-credentials: false
+
+      - name: Verify links and assets and stage dist
+        run: |
+          python3 - <<'PY'
+          import html.parser
+          import pathlib
+          import shutil
+
+          site = pathlib.Path("site")
+          dist = pathlib.Path("dist")
+          if dist.exists():
+              shutil.rmtree(dist)
+          dist.mkdir(parents=True)
+
+          required = ["index.html", "es/index.html", "styles.css", ".nojekyll"]
+          for rel in required:
+              p = site / rel
+              if not p.exists():
+                  raise SystemExit(f"Missing required file in vulpi-apps/website: {rel}")
+
+          class LinkParser(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+                  self.refs = []
+              def handle_starttag(self, tag, attrs):
+                  d = dict(attrs)
+                  if "id" in d:
+                      self.ids.add(d["id"])
+                  for attr in ("href", "src"):
+                      if attr in d:
+                          self.refs.append(d[attr])
+
+          for html_rel in ("index.html", "es/index.html"):
+              p = site / html_rel
+              text = p.read_text(encoding="utf-8")
+              if '<link rel="canonical" href="https://vulpi-apps.github.io/">' not in text:
+                  raise SystemExit(f"{html_rel}: missing canonical URL https://vulpi-apps.github.io/")
+              parser = LinkParser()
+              parser.feed(text)
+              for ref in parser.refs:
+                  if ref.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if ref.startswith("#"):
+                      target_id = ref[1:]
+                      if target_id not in parser.ids:
+                          raise SystemExit(f"{html_rel}: broken anchor #{target_id}")
+                      continue
+                  target = (p.parent / ref).resolve()
+                  if not target.exists():
+                      raise SystemExit(f"{html_rel}: missing local target {ref} -> {target}")
+
+          excluded = {".git", ".github", "README.md"}
+          for item in site.iterdir():
+              if item.name in excluded:
+                  continue
+              dest = dist / item.name
+              if item.is_dir():
+                  shutil.copytree(item, dest)
+              else:
+                  shutil.copy2(item, dest)
+
+          print("Verified and staged dist/:", sorted(p.name for p in dist.iterdir()))
+          PY
+
+      - name: Setup GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
