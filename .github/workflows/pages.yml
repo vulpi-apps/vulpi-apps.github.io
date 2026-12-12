@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    name: Verify and stage website
+    name: Build, verify, and stage website
     runs-on: ubuntu-latest
     steps:
       - name: Checkout root repository
@@ -37,10 +37,34 @@ jobs:
           path: site
           persist-credentials: false
 
-      - name: Verify links and assets and stage dist
+      - name: Check whether vulpi-apps/website uses Astro build
+        id: site_mode
+        run: |
+          if [ -f site/package.json ] && [ -f site/astro.config.mjs ]; then
+            echo "astro=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "astro=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js (Astro mode)
+        if: steps.site_mode.outputs.astro == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install dependencies and build Astro site
+        if: steps.site_mode.outputs.astro == 'true'
+        working-directory: site
+        run: |
+          npm ci
+          npm run build
+          node scripts/verify-site.mjs dist
+
+      - name: Stage dist output
         run: |
           python3 - <<'PY'
-          import html.parser
           import pathlib
           import shutil
 
@@ -48,57 +72,25 @@ jobs:
           dist = pathlib.Path("dist")
           if dist.exists():
               shutil.rmtree(dist)
-          dist.mkdir(parents=True)
 
-          required = ["index.html", "es/index.html", "styles.css", ".nojekyll"]
-          for rel in required:
-              p = site / rel
-              if not p.exists():
-                  raise SystemExit(f"Missing required file in vulpi-apps/website: {rel}")
-
-          class LinkParser(html.parser.HTMLParser):
-              def __init__(self):
-                  super().__init__()
-                  self.ids = set()
-                  self.refs = []
-              def handle_starttag(self, tag, attrs):
-                  d = dict(attrs)
-                  if "id" in d:
-                      self.ids.add(d["id"])
-                  for attr in ("href", "src"):
-                      if attr in d:
-                          self.refs.append(d[attr])
-
-          for html_rel in ("index.html", "es/index.html"):
-              p = site / html_rel
-              text = p.read_text(encoding="utf-8")
-              if '<link rel="canonical" href="https://vulpi-apps.github.io/">' not in text:
-                  raise SystemExit(f"{html_rel}: missing canonical URL https://vulpi-apps.github.io/")
-              parser = LinkParser()
-              parser.feed(text)
-              for ref in parser.refs:
-                  if ref.startswith(("http://", "https://", "mailto:")):
+          site_dist = site / "dist"
+          if (site / "package.json").exists() and site_dist.exists():
+              shutil.copytree(site_dist, dist)
+          else:
+              dist.mkdir(parents=True)
+              excluded = {".git", ".github", "README.md"}
+              for item in site.iterdir():
+                  if item.name in excluded:
                       continue
-                  if ref.startswith("#"):
-                      target_id = ref[1:]
-                      if target_id not in parser.ids:
-                          raise SystemExit(f"{html_rel}: broken anchor #{target_id}")
-                      continue
-                  target = (p.parent / ref).resolve()
-                  if not target.exists():
-                      raise SystemExit(f"{html_rel}: missing local target {ref} -> {target}")
+                  dest = dist / item.name
+                  if item.is_dir():
+                      shutil.copytree(item, dest)
+                  else:
+                      shutil.copy2(item, dest)
 
-          excluded = {".git", ".github", "README.md"}
-          for item in site.iterdir():
-              if item.name in excluded:
-                  continue
-              dest = dist / item.name
-              if item.is_dir():
-                  shutil.copytree(item, dest)
-              else:
-                  shutil.copy2(item, dest)
-
-          print("Verified and staged dist/:", sorted(p.name for p in dist.iterdir()))
+          if not (dist / "index.html").exists() or not (dist / "es" / "index.html").exists():
+              raise SystemExit("Missing staged index.html or es/index.html in dist/")
+          print("Staged dist/:", sorted(p.name for p in dist.iterdir()))
           PY
 
       - name: Setup GitHub Pages
